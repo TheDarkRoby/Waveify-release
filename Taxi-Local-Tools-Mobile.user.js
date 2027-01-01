@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Taxi Local Tools (Mobile & Desktop)
 // @namespace    local.taxi.devtools
-// @version      1.3.0
+// @version      1.4.0
 // @description  Mobile and desktop camera tools with opt-in private-session movement testing.
 // @match        https://www.tarifas.cab/*
 // @match        https://tarifas.cab/*
@@ -48,6 +48,7 @@
   const stopAltitude = () => { clearInterval(altitudeTimer); altitudeTimer = null; };
   const installed = new WeakSet();
   let ui, open = false, mesh, meshGeo, ownerView, lastError = "";
+  let waypoint = null, pickingWaypoint = false;
   let pending = null;
   try { pending = JSON.parse(sessionStorage.getItem(STORE + ":destination") || "null"); } catch {}
   const city = () => bridge.city?.x?.id || ({"/":"athens","/thessaloniki":"thessaloniki","/patra":"patra","/larissa":"larissa","/volos":"volos"}[location.pathname] || "");
@@ -70,7 +71,7 @@
     if (!Object.hasOwn(defaults, k)) return;
     if (state[k] === value) return;
     state[k] = value;
-    if(!canMove()){ state.fly=false; state.collision="normal"; }
+    if(!canMove()){ state.fly=false; state.collision="normal"; waypoint=null; pickingWaypoint=false; }
     if(!state.fly) stopAltitude();
     save(); refresh();
   }
@@ -81,6 +82,93 @@
     car().place(x, z, h);
     message("Moved to " + Math.round(x) + ", " + Math.round(z));
     return true;
+  }
+  // Standalone test waypoint, using the map's own coordinate transform. It
+  // never alters GPS entitlements, the route planner, fares or game saves.
+  function mapPoint(map, clientX, clientY) {
+    const view=map?.view, rect=map?.c?.getBoundingClientRect?.();
+    if (!view || !rect || ![view.x,view.z,view.k,rect.left,rect.top,rect.width,rect.height,clientX,clientY].every(Number.isFinite)
+        || view.k<=0 || rect.width<=0 || rect.height<=0) return null;
+    if(clientX<rect.left||clientX>rect.left+rect.width||clientY<rect.top||clientY>rect.top+rect.height)return null;
+    const x=view.x+(clientX-rect.left-rect.width/2)/view.k;
+    const z=view.z+(clientY-rect.top-rect.height/2)/view.k;
+    return Number.isFinite(x)&&Number.isFinite(z)?{x,z}:null;
+  }
+  function validWaypoint() { return waypoint?.map===bridge.map && waypoint?.city===city() ? waypoint : null; }
+  function startWaypoint() {
+    if(!canMove())return message("Enable private-session testing first.");
+    const map=bridge.map;
+    if(!map?.c||!map?.known||typeof map.toggle!=="function"||typeof map.pin!=="function")
+      return message("Waiting for the in-game map adapter.");
+    if(map.here)return message("Close the current map dialog first.");
+    if(open)show();
+    pickingWaypoint=true;
+    try {
+      if(!map.open)map.toggle(true);
+      refresh();
+      return true;
+    } catch (e) {
+      pickingWaypoint=false;
+      lastError=String(e.message||e);
+      refresh();
+      if(!open)show();
+      message("Could not open map: "+lastError);
+    }
+  }
+  function clearWaypoint() {
+    pickingWaypoint=false; waypoint=null; refresh();
+  }
+  function goWaypoint() {
+    if(!canMove())return message("Enable private-session testing first.");
+    const point=validWaypoint();
+    if(!point)return message("Select a test waypoint first.");
+    if(go(point.x,point.z,Number.isFinite(car()?.h)?car().h:0)){
+      pickingWaypoint=false;
+      if(bridge.map?.open)bridge.map.toggle(false);
+      refresh();
+      return true;
+    }
+  }
+  function updateWaypointUI() {
+    if(!ui)return;
+    const map=bridge.map, point=validWaypoint(), visible=!!(canMove()&&map?.open&&!open&&(pickingWaypoint||point));
+    const q=s=>ui.querySelector(s), bar=q("#waypointToolbar"), marker=q("#waypointMarker");
+    bar.hidden=!visible;
+    marker.hidden=true;
+    if(!visible)return;
+    setText(q("#waypointPrompt"),pickingWaypoint?"Tap a location on the map":("Waypoint · "+Math.round(point.x)+", "+Math.round(point.z)));
+    q("#mapGoWaypoint").disabled=pickingWaypoint||!point;
+    q("#mapPickAgain").hidden=pickingWaypoint;
+    setText(q("#mapCancelWaypoint"),pickingWaypoint?"Cancel":"Clear");
+    if(!point||!map.view||!map.c)return;
+    const rect=map.c.getBoundingClientRect(), {x,z,k}=map.view;
+    const sx=rect.left+rect.width/2+(point.x-x)*k, sz=rect.top+rect.height/2+(point.z-z)*k;
+    if(![sx,sz,k].every(Number.isFinite)||k<=0||sx<rect.left||sx>rect.left+rect.width||sz<rect.top||sz>rect.top+rect.height)return;
+    marker.style.left=sx+"px";marker.style.top=sz+"px";marker.hidden=false;
+  }
+  function installMap(map) {
+    if(!map||installed.has(map)||typeof map.pin!=="function"||typeof map.toggle!=="function")return;
+    installed.add(map);
+    const pin=map.pin, toggleMap=map.toggle, over=map.over;
+    map.pin=function(x,y,...args){
+      // Game taps already distinguish dragging and multi-touch. Only consume
+      // the single tap while the explicit test picker is armed.
+      if(canMove()&&pickingWaypoint&&this===bridge.map&&this.open&&!this.here){
+        const p=mapPoint(this,x,y);
+        if(p){waypoint={...p,city:city(),map:this};pickingWaypoint=false;refresh();return;}
+      }
+      return pin.call(this,x,y,...args);
+    };
+    map.toggle=function(...args){
+      const result=toggleMap.apply(this,args);
+      if(this===bridge.map){if(!this.open)pickingWaypoint=false;refresh();}
+      return result;
+    };
+    if(typeof over==="function")map.over=function(...args){
+      const result=over.apply(this,args);
+      if(this===bridge.map&&(pickingWaypoint||waypoint))updateWaypointUI();
+      return result;
+    };
   }
   // Search only the navigation data already loaded by this game instance.
   const normalize = value => String(value ?? "").normalize("NFD")
@@ -238,8 +326,9 @@
     };
   }
   function connect(part) {
+    if(part.map && part.map!==bridge.map){waypoint=null;pickingWaypoint=false;}
     Object.assign(bridge, part);
-    installCar(bridge.car); installView(bridge.view);
+    installCar(bridge.car); installView(bridge.view); installMap(bridge.map);
     if (pending && canMove() && car() && bridge.city?.w) {
       const dest = spots().find(s => s[0] === pending.name);
       const xyz = dest ? [dest[1],dest[2],0] : [pending.x,pending.z,pending.h];
@@ -255,7 +344,7 @@
 
   // The uploaded game's modules expose different constructors. Capture their
   // objects at startup, without fetching scripts or accessing network APIs.
-  const modules = new Map([[341828,["U","car"]],[337753,["f","view"]],[296139,["f","traffic"]]]);
+  const modules = new Map([[341828,["U","car"]],[337753,["f","view"]],[296139,["f","traffic"]],[60434,["I","map"]]]);
   const patchedFactories = new WeakSet(), patchedQueues = new WeakSet();
   function patchFactory(fn, [exportName, kind]) {
     if (patchedFactories.has(fn)) return fn;
@@ -321,6 +410,8 @@
 
   window.TaxiLocalTools = {
     state, set, connect, teleport: go, searchStreets, nearbyPlayers, goStreet, goPlayer,
+    startWaypoint, goWaypoint, clearWaypoint,
+    get waypoint() { const p=validWaypoint();return p?{x:p.x,z:p.z,city:p.city}:null; },
     get ready() { return !!(bridge.car && bridge.view); },
     get local() { return local; },
     get coords() { return car() ? { x:car().x, z:car().z, h:car().h } : null; }
@@ -330,6 +421,7 @@
     if (!ui) mount();
     if (!ui) return;
     open = !open;
+    if(open)pickingWaypoint=false;
     ui.querySelector("#panel").hidden = !open;
     ui.querySelector("#launcher").hidden = open;
     ui.querySelector("#launcher").setAttribute("aria-expanded", String(open));
@@ -348,7 +440,7 @@
   }, true);
   window.addEventListener("blur", stopAltitude);
   window.addEventListener("wheel", e => {
-    if (canMove() && state.fly && !open) {
+    if (canMove() && state.fly && !open && !bridge.map?.open) {
       e.preventDefault(); e.stopImmediatePropagation();
       set("height", state.height + (e.deltaY < 0 ? state.wheelStep : -state.wheelStep));
     }
@@ -379,7 +471,12 @@
       .hint{color:#939ca9;font-size:11px;line-height:1.55;margin:9px 0}.notice{font-size:11px;color:#f4c453;line-height:1.5;min-height:18px;margin-top:12px}.coords{font-size:12px;color:#c2c9d4;font-variant-numeric:tabular-nums;padding:7px 0;white-space:pre-wrap}
       footer{margin-top:12px;padding-top:12px;border-top:1px solid #252b34;display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#969faa} kbd{background:#252a32;color:#d0d5df;border:1px solid #353d49;padding:3px 6px;border-radius:5px;font:inherit}
       #launcher{display:none}
-      #launcher[hidden],#touchFlight[hidden]{display:none!important}
+      #launcher[hidden],#touchFlight[hidden],#waypointToolbar[hidden],#waypointMarker[hidden]{display:none!important}
+      #waypointToolbar{pointer-events:auto;position:absolute;top:10px;left:50%;transform:translateX(-50%);background:#111419f2;border:1px solid #363b45;border-radius:12px;padding:8px 10px;max-width:calc(100vw - 24px);width:max-content;box-shadow:0 6px 24px #0005;text-align:center;z-index:3}
+      #waypointPrompt{font-size:12px;color:#f4c453;font-weight:650;margin-bottom:6px}
+      #waypointToolbar .actions{margin:0;gap:5px}
+      #waypointMarker{position:fixed;pointer-events:none;width:24px;height:24px;transform:translate(-50%,-50%);border:3px solid #fff;background:#19a8e7;border-radius:50%;box-shadow:0 1px 5px #000b;z-index:2}
+      #waypointMarker:after{content:"";position:absolute;inset:5px;border-radius:50%;background:#fff}
       #launcher{pointer-events:auto;position:absolute;top:12px;left:12px;z-index:2;background:#171c24;color:#f4c453;border:1px solid #5b4b29;box-shadow:0 6px 24px #0007;border-radius:12px;padding:12px 14px;font-size:13px;font-weight:750;touch-action:manipulation}
       #touchFlight{pointer-events:auto;position:absolute;right:12px;top:40%;display:flex;gap:6px;flex-direction:column;touch-action:none;user-select:none}
       #touchFlight .altLabel{font-size:10px;text-align:center;color:#fff;text-shadow:0 1px 3px #000}
@@ -393,6 +490,11 @@
       <button data-alt="1" aria-label="Increase altitude">↑</button>
       <span class="altLabel" id="altLabel">0 m</span>
       <button data-alt="-1" aria-label="Decrease altitude">↓</button>
+    </div>
+    <div id="waypointMarker" hidden aria-hidden="true"></div>
+    <div id="waypointToolbar" hidden>
+      <div id="waypointPrompt" aria-live="polite"></div>
+      <div class="actions"><button id="mapPickAgain">Move pin</button><button id="mapGoWaypoint" class="primary">Teleport</button><button id="mapCancelWaypoint">Cancel</button></div>
     </div>
     <div id="panel" hidden>
       <header><h1>Taxi local tools</h1><button class="close" id="close" aria-label="Close">×</button></header>
@@ -410,6 +512,9 @@
         <h2>Position</h2><div class="coords" id="coords">Waiting for taxi…</div>
         <div class="grid three"><label class="field">X<input id="x" type="number" step="any"></label><label class="field">Z<input id="z" type="number" step="any"></label><label class="field">Heading<input id="h" type="number" step="any" value="0"></label></div>
         <div class="actions"><button id="copy">Use current</button><button id="teleport" class="primary">Teleport</button></div>
+        <h2>Map waypoint</h2>
+        <div class="coords" id="waypointStatus">No waypoint selected</div>
+        <div class="actions"><button id="pickWaypoint">Select on map</button><button id="goWaypoint" class="primary">Teleport</button><button id="clearWaypoint">Clear</button></div>
         <h2>Street search (Οδοί)</h2>
         <label class="field">Street name<input id="streetQuery" type="text" placeholder="e.g. Τσιμισκή" autocomplete="off"></label>
         <div class="actions"><button id="findStreet">Find streets</button></div>
@@ -439,13 +544,21 @@
     const q = s => ui.querySelector(s);
     q("#close").onclick = show;
     q("#launcher").onclick = show;
+    q("#pickWaypoint").onclick=startWaypoint;
+    q("#mapPickAgain").onclick=startWaypoint;
+    q("#goWaypoint").onclick=q("#mapGoWaypoint").onclick=goWaypoint;
+    q("#clearWaypoint").onclick=clearWaypoint;
+    q("#mapCancelWaypoint").onclick=()=>{
+      if(pickingWaypoint){pickingWaypoint=false;refresh();}
+      else clearWaypoint();
+    };
     ui.querySelectorAll("[data-alt]").forEach(b=>{
       const change=()=>{
-        if(canMove()&&state.fly&&!open) set("height",state.height+Number(b.dataset.alt)*state.wheelStep);
+        if(canMove()&&state.fly&&!open&&!bridge.map?.open) set("height",state.height+Number(b.dataset.alt)*state.wheelStep);
         else stopAltitude();
       };
       b.addEventListener("pointerdown",e=>{
-        if(!canMove()||!state.fly||open)return;
+        if(!canMove()||!state.fly||open||bridge.map?.open)return;
         stopAltitude(); change();
         b.setPointerCapture?.(e.pointerId);
         altitudeTimer=setInterval(change,180);
@@ -520,7 +633,7 @@
       location.assign(item[2]);
     };
     q("#reset").onclick = () => {
-      Object.assign(state,defaults); stopAltitude(); save(); refresh(); message("Settings reset.");
+      Object.assign(state,defaults); stopAltitude(); waypoint=null;pickingWaypoint=false; save(); refresh(); message("Settings reset.");
     };
 
     refresh();
@@ -530,10 +643,18 @@
   function refresh() {
     if (!ui) return;
     const q=s=>ui.querySelector(s);
-    q("#touchFlight").hidden=!(canMove()&&state.fly&&!open);
+    q("#touchFlight").hidden=!(canMove()&&state.fly&&!open&&!bridge.map?.open);
+    q("#launcher").hidden=open||!!(canMove()&&bridge.map?.open&&(pickingWaypoint||validWaypoint()));
+    if(bridge.map?.open)stopAltitude();
+    updateWaypointUI();
     setText(q("#altLabel"),Math.round(state.height)+" m");
     if (!open) return;
     for(const id of ["#teleport","#spawn","#mapTeleport","#goStreet","#goPlayer"]) q(id).disabled=!canMove();
+    const point=validWaypoint();
+    q("#pickWaypoint").disabled=!canMove()||!bridge.map?.known;
+    q("#goWaypoint").disabled=!canMove()||!point;
+    q("#clearWaypoint").disabled=!point;
+    setText(q("#waypointStatus"),point?"X "+Math.round(point.x)+"   Z "+Math.round(point.z):"No waypoint selected");
     ui.querySelectorAll("[data-setting]").forEach(i=>{
       const k=i.dataset.setting;
       if(["fly","flySpeed","wheelStep","collision"].includes(k))i.disabled=!canMove();
