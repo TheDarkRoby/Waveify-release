@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Taxi Local Tools (Mobile & Desktop)
 // @namespace    local.taxi.devtools
-// @version      1.4.0
-// @description  Mobile and desktop camera tools with opt-in private-session movement testing.
+// @version      2.1.0
+// @description  Camera, graphics, local audio and authorized private-session movement tools.
 // @match        https://www.tarifas.cab/*
 // @match        https://tarifas.cab/*
 // @match        http://localhost/*
@@ -12,42 +12,69 @@
 // @grant        none
 // ==/UserScript==
 
+/*
+ * Taxi Local Tools — camera, graphics and local audio utilities.
+ * Movement is opt-in for authorized private sessions or localhost.
+ * No game entitlement, queue, age verification or multiplayer audio changes.
+ */
 (() => {
   "use strict";
   if (window.TaxiLocalTools) return;
+
   const local = ["localhost", "127.0.0.1", "::1"].includes(location.hostname);
+
+  // Device hints, used to pick the smoothest settings.
+  const ua = navigator.userAgent || "";
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile|Windows Phone/i.test(ua);
+  const isTouch = ("ontouchstart" in window) || (navigator.maxTouchPoints || 0) > 0;
+  const prefersReduced = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const lowGfxDefault = isMobile || (isTouch && Math.min(window.innerWidth, window.innerHeight) < 900) || prefersReduced;
+
   const STORE = "taxi-local-tools:v1";
   const defaults = {
     third: false, height: 0, distance: 12, cameraHeight: 5,
     length: 1, tall: 1, width: 1, collision: "normal",
-    fly: false, flySpeed: 30, wheelStep: 5, privateTesting: false, balance: 0, mockPremium: false
+    fly: false, flySpeed: 30, wheelStep: 5, privateTesting: false,
+    lowGraphics: lowGfxDefault, renderCapEnabled: lowGfxDefault, renderScale: .50,
+    showHeight: true, burn: false, soundRepeat: false, soundVolume: .8
   };
   const finite = (v, fallback, min, max) => {
     const n = Number(v);
     return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
   };
   function load() {
-    try { return { ...defaults, ...JSON.parse(localStorage.getItem(STORE) || "{}") }; }
-    catch { return { ...defaults }; }
+    try {
+      const stored=JSON.parse(localStorage.getItem(STORE)||"{}"), result={...defaults};
+      for(const k of Object.keys(defaults)) if(Object.hasOwn(stored,k))result[k]=stored[k];
+      return result;
+    } catch { return {...defaults}; }
   }
   const state = load();
   const bounds = {
     height: [-300, 2000], distance: [3, 300], cameraHeight: [1, 200],
     length: [.1, 10], tall: [.1, 10], width: [.1, 10],
-    flySpeed: [1, 300], wheelStep: [.1, 100], balance: [0, 1e15]
+    flySpeed: [1, 300], wheelStep: [.1, 100], renderScale: [.40, 1],
+    soundVolume: [0, 1]
   };
   for (const [k, [lo, hi]] of Object.entries(bounds)) state[k] = finite(state[k], defaults[k], lo, hi);
   if (!["normal", "cars", "all"].includes(state.collision)) state.collision = "normal";
   state.privateTesting = state.privateTesting === true;
+  state.renderCapEnabled = state.renderCapEnabled === true;
+  state.lowGraphics = state.lowGraphics === true;
+  state.showHeight = state.showHeight !== false;
+  state.burn = state.burn === true;
+  state.soundRepeat = state.soundRepeat === true;
+
   const canMove = () => local || state.privateTesting;
-  if (!canMove()) { state.fly = false; state.collision = "normal"; }
+  if (!canMove()) { state.fly = false; state.collision = "normal"; state.burn=false; }
   function save() { try { localStorage.setItem(STORE, JSON.stringify(state)); } catch {} }
+
   const bridge = {};
   let refreshTimer = null;
   let altitudeTimer = null;
   const stopAltitude = () => { clearInterval(altitudeTimer); altitudeTimer = null; };
   const installed = new WeakSet();
-  let ui, open = false, mesh, meshGeo, ownerView, lastError = "";
+  let ui, hostEl = null, open = false, activeTab="camera", mesh, meshGeo, ownerView, lastError = "";
   let waypoint = null, pickingWaypoint = false;
   let pending = null;
   try { pending = JSON.parse(sessionStorage.getItem(STORE + ":destination") || "null"); } catch {}
@@ -62,19 +89,75 @@
     return Array.isArray(list) ? list.filter(s => Array.isArray(s) && Number.isFinite(s[1]) && Number.isFinite(s[2])) : [];
   };
   const message = (s) => { if (ui) ui.querySelector("#notice").textContent = s; };
+
+  // Graphics: keep UI effects scoped to this menu, and offer the game's own
+  // supported quality choice plus a reversible cap on its native render scale.
+  function applyGraphics() { hostEl?.classList.toggle("lowg", !!state.lowGraphics); }
+  let paceControl=null;
+  function installRenderCap(view) {
+    const pace=view?.pace;
+    if(!pace||typeof pace.rescale!=="function"||paceControl?.pace===pace)return;
+    const native=pace.rescale;
+    const control={pace,native,prior:null};
+    paceControl=control;
+    pace.rescale=function(value,...args){
+      if(state.renderCapEnabled && Number.isFinite(value)){
+        const capped=Math.min(value,state.renderScale);
+        if(Math.abs(capped-this.scale)<.001)return;
+        return native.call(this,capped,...args);
+      }
+      return native.call(this,value,...args);
+    };
+    applyRenderCap();
+  }
+  function applyRenderCap() {
+    const c=paceControl;
+    if(!c||!Number.isFinite(c.pace.scale))return;
+    if(state.renderCapEnabled){
+      if(c.prior===null)c.prior=c.pace.scale;
+      // Do not increase resolution when the native adaptive controller already
+      // selected a lower one. Resize only when the cap actually changes output.
+      const capped=Math.min(c.pace.scale,state.renderScale);
+      if(Math.abs(capped-c.pace.scale)>.001)c.native.call(c.pace,capped);
+    }else if(c.prior!==null){
+      const restore=Math.min(c.prior,Number.isFinite(c.pace.most)?c.pace.most:c.prior);
+      c.prior=null;
+      if(Math.abs(restore-c.pace.scale)>.001)c.native.call(c.pace,restore);
+    }
+  }
+  function chooseGraphics(automatic=false) {
+    const g=bridge.graphics, choices=bridge.graphicsOptions?.CHOICES;
+    if(typeof g?.choose!=="function"||!Array.isArray(choices)||!choices.length)
+      return message("Waiting for the game's graphics settings.");
+    const preset=automatic?null:choices.at(-1);
+    message(automatic?"Applying automatic graphics…":"Applying lowest native preset…");
+    // This is the game's normal settings callback; it may reload the page.
+    g.choose(preset);
+    refresh();
+  }
+  function syncAll() { applyGraphics(); applyRenderCap(); updateSoundUI(); }
+
   function set(k, value) {
-    if (!local && ["balance","mockPremium"].includes(k)) return;
-    if (!canMove() && ["fly","collision"].includes(k)) return;
-    if(k==="privateTesting") value=value===true;
+    if (!canMove() && ["fly","collision","burn"].includes(k)) return;
+    if (k === "privateTesting") value = value === true;
+    if (["third","lowGraphics","renderCapEnabled","showHeight","burn","soundRepeat","fly"].includes(k)) value = value === true;
     if (bounds[k]) value = finite(value, defaults[k], ...bounds[k]);
     if (k === "collision" && !["normal","cars","all"].includes(value)) return;
     if (!Object.hasOwn(defaults, k)) return;
     if (state[k] === value) return;
     state[k] = value;
-    if(!canMove()){ state.fly=false; state.collision="normal"; waypoint=null; pickingWaypoint=false; }
-    if(!state.fly) stopAltitude();
-    save(); refresh();
+    if (!canMove()) { state.fly = false; state.collision = "normal"; state.burn=false; waypoint = null; pickingWaypoint = false; }
+    if (!state.fly) stopAltitude();
+    // Keep the extras and the soundboard in step with the new setting.
+    if (k === "soundRepeat" && audio) audio.loop = !!state.soundRepeat;
+    if (k === "soundVolume" && audio) audio.volume = finite(state.soundVolume, .8, 0, 1);
+    if (k === "lowGraphics") applyGraphics();
+    if (k === "renderCapEnabled" || k === "renderScale") applyRenderCap();
+    if (k === "soundRepeat") updateSoundUI();
+    save();
+    refresh();
   }
+
   function go(x, z, h) {
     if (!canMove()) return message("Enable private-session testing first.");
     if (!car()?.place) return message("Waiting for the local car adapter.");
@@ -233,11 +316,121 @@
     if (!p) return message("Taxi is no longer nearby. Search again.");
     return go(p.x-10*Math.cos(p.h),p.z-10*Math.sin(p.h),p.h);
   }
+
+  // ------------------------------------------------------- lobby player buttons
+  // Everyone in the lobby, each with a friendly one-tap Teleport button.
+  function lobbyPlayers() {
+    if(!canMove())return [];
+    return nearbyPlayers().map(p=>({...p,label:"Taxi #"+p.id}));
+  }
+  function goPlayerAny(id) { return goPlayer(id); }
+  let lobbySig = "";
+  function renderLobby() {
+    if (!ui) return;
+    const el = ui.querySelector("#lobbyList");
+    if (!el) return;
+    const list = lobbyPlayers();
+    const sig = (canMove()?"test:":"locked:")+list.map(p => p.id).join("|");
+    if (sig === lobbySig) return;
+    lobbySig = sig;
+    if (!list.length) {
+      const empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = canMove()?"No players nearby yet.":"Enable authorized private-session testing first.";
+      el.replaceChildren(empty);
+      return;
+    }
+    el.replaceChildren(...list.map(p => {
+      const rowEl = document.createElement("div");
+      rowEl.className = "player";
+      const name = document.createElement("span");
+      name.className = "pname";
+      name.textContent = p.label;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "primary";
+      btn.textContent = "Teleport";
+      btn.dataset.player = p.id;
+      rowEl.append(name, btn);
+      return rowEl;
+    }));
+  }
+
+  // Local soundboard. No voice transport, radio hooks, age-gate control,
+  // network upload, or cross-client audio sharing.
+  let audio = null, soundUrl = null, soundName = "";
+  function ensureAudio() {
+    if (!audio) {
+      audio = new Audio();
+      audio.preload = "metadata";
+      audio.addEventListener("ended", updateSoundUI);
+      audio.addEventListener("play", updateSoundUI);
+      audio.addEventListener("pause", updateSoundUI);
+      audio.addEventListener("error",()=>{message("This audio file could not be played.");updateSoundUI();});
+    }
+    return audio;
+  }
+  function loadSoundFile(file) {
+    if (!file) return;
+    if(file.type&&!file.type.startsWith("audio/"))return message("Choose a supported audio file.");
+    if(audio)audio.pause();
+    if (soundUrl) { try { URL.revokeObjectURL(soundUrl); } catch {} }
+    soundUrl = URL.createObjectURL(file);
+    soundName = file.name || "sound";
+    const a = ensureAudio();
+    a.src = soundUrl;
+    a.loop = !!state.soundRepeat;
+    a.volume = finite(state.soundVolume, .8, 0, 1);
+    try { a.currentTime = 0; } catch {}
+    message("Loaded sound: " + soundName);
+    updateSoundUI();
+  }
+  function soundPlay() {
+    if (!soundUrl) return message("Choose a sound file first.");
+    const a = ensureAudio();
+    a.loop = !!state.soundRepeat;
+    a.volume = finite(state.soundVolume, .8, 0, 1);
+    a.play().then(updateSoundUI)
+      .catch(() => { message("Tap Play again to allow sound."); });
+  }
+  function soundPause() {
+    if (!audio) return;
+    try { audio.pause(); } catch {}
+    updateSoundUI();
+  }
+  function soundStop() {
+    if (!audio) return;
+    try { audio.pause(); audio.currentTime = 0; } catch {}
+    updateSoundUI();
+  }
+  window.addEventListener("pagehide",()=>{
+    if(audio){audio.pause();audio.removeAttribute?.("src");audio.load?.();}
+    if(soundUrl){URL.revokeObjectURL(soundUrl);soundUrl=null;soundName="";}
+  });
+  function updateSoundUI() {
+    if (!ui) return;
+    const q = s => ui.querySelector(s);
+    const status = q("#soundStatus");
+    if (status) {
+      const playing = !!(audio && !audio.paused && !audio.ended);
+      status.textContent = soundUrl
+        ? (playing ? "Playing: " : "Loaded: ") + soundName + (state.soundRepeat ? " · repeat on" : "")
+        : "No sound loaded";
+    }
+    const rep = q("#soundRepeat");
+    if (rep) rep.setAttribute("aria-pressed", String(!!state.soundRepeat));
+  }
+
   function installCar(c) {
     if (!c || installed.has(c)) return;
     installed.add(c);
-    // Physics changes stay disabled until local or explicitly opted in.
+    // Physics changes stay off until you ask for them; everything is friendly.
     const update = c.update, box = c.box, collide = c.collide, stay = c.stay;
+    let velocity=0, steering=0;
+    if(typeof c.place==="function"){
+      const place=c.place;
+      c.place=function(...args){velocity=steering=0;return place.apply(this,args);};
+    }
     if (typeof box === "function") c.box = function (...args) {
       if (canMove() && (state.fly || state.collision === "all" ||
           (state.collision === "cars" && ["car","parked"].includes(args[8])))) return;
@@ -252,19 +445,28 @@
       return stay.apply(this, args);
     };
     if (typeof update === "function") c.update = function (...args) {
-      if (!canMove() || !state.fly) return update.apply(this, args);
-      const dt = finite(args[0], .016, 0, .1);
-      // The game combines its own touchscreen, keyboard and wheel into this input.
-      const input = args[1];
-      const gas = open ? 0 : finite(input?.gas,0,0,1);
-      const brake = open ? 0 : finite(input?.brake,0,0,1);
-      const steer = open ? 0 : finite(input?.steer,0,-1,1);
-      this.h += steer * dt * 1.8;
-      const d = (gas-brake) * dt * state.flySpeed;
-      this.x += Math.cos(this.h) * d;
-      this.z += Math.sin(this.h) * d;
-      this.v = this.side = this.yaw = 0;
-      if (Array.isArray(this.hits)) this.hits.length = 0;
+      if (!canMove() || !state.fly) {velocity=steering=0;return update.apply(this,args);}
+      const dt=finite(args[0],.016,0,.1), input=args[1];
+      const blocked=open||!!bridge.map?.open;
+      const gas=blocked?0:finite(input?.gas,0,0,1);
+      const brake=blocked?0:finite(input?.brake,0,0,1);
+      const turn=blocked?0:finite(input?.steer,0,-1,1);
+      const boost=state.burn?1.35:1;
+      const target=(gas-brake)*state.flySpeed*boost;
+      if(blocked){velocity=steering=0;}
+      else {
+        // Frame-rate-independent acceleration, responsive braking and smooth steering.
+        velocity+=(target-velocity)*(1-Math.exp(-dt*(target===0||Math.sign(target)!==Math.sign(velocity)?24:12)));
+        steering+=(turn-steering)*(1-Math.exp(-dt*18));
+        if(Math.abs(velocity)<.01)velocity=0;
+        if(Math.abs(steering)<.001)steering=0;
+      }
+      this.h+=steering*dt*1.8;
+      const distance=velocity*dt;
+      this.x+=Math.cos(this.h)*distance;
+      this.z+=Math.sin(this.h)*distance;
+      this.v=this.side=this.yaw=0;
+      if(Array.isArray(this.hits))this.hits.length=0;
       this.settle?.(dt);
     };
   }
@@ -329,6 +531,8 @@
     if(part.map && part.map!==bridge.map){waypoint=null;pickingWaypoint=false;}
     Object.assign(bridge, part);
     installCar(bridge.car); installView(bridge.view); installMap(bridge.map);
+    // Keep the friendly extras in step with the freshly connected game objects.
+    installRenderCap(bridge.view);
     if (pending && canMove() && car() && bridge.city?.w) {
       const dest = spots().find(s => s[0] === pending.name);
       const xyz = dest ? [dest[1],dest[2],0] : [pending.x,pending.z,pending.h];
@@ -344,7 +548,7 @@
 
   // The uploaded game's modules expose different constructors. Capture their
   // objects at startup, without fetching scripts or accessing network APIs.
-  const modules = new Map([[341828,["U","car"]],[337753,["f","view"]],[296139,["f","traffic"]],[60434,["I","map"]]]);
+  const modules = new Map([[341828,["U","car"]],[337753,["f","view"]],[296139,["f","traffic"]],[60434,["I","map"]],[877478,["S","graphics"]]]);
   const patchedFactories = new WeakSet(), patchedQueues = new WeakSet();
   function patchFactory(fn, [exportName, kind]) {
     if (patchedFactories.has(fn)) return fn;
@@ -364,6 +568,7 @@
                 if (kind === "traffic") {
                   try { part.paint = ctx.i(110528).E; } catch {}
                 }
+                if(kind==="graphics"){try{part.graphicsOptions=ctx.i(945205);}catch{}}
                 connect(part);
                 return obj;
               }
@@ -410,7 +615,10 @@
 
   window.TaxiLocalTools = {
     state, set, connect, teleport: go, searchStreets, nearbyPlayers, goStreet, goPlayer,
-    startWaypoint, goWaypoint, clearWaypoint,
+    startWaypoint, goWaypoint, clearWaypoint, chooseGraphics,
+    // Friendly extras for anyone who wants to call them directly.
+    goPlayerAny, lobbyPlayers, loadSoundFile, soundPlay, soundPause, soundStop,
+    get soundName() { return soundName; },
     get waypoint() { const p=validWaypoint();return p?{x:p.x,z:p.z,city:p.city}:null; },
     get ready() { return !!(bridge.car && bridge.view); },
     get local() { return local; },
@@ -453,42 +661,84 @@
     const host = document.createElement("div");
     host.id = "taxi-local-tools-root";
     host.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647";
+    hostEl = host;
     ui = host.attachShadow({mode:"open"});
     ui.innerHTML = `<style>
-      :host{font-family:Inter,Segoe UI,system-ui,sans-serif;color:#f2f4f8;color-scheme:dark;--border:#2b3038;--accent:#f4c453}
-      *{box-sizing:border-box} #panel[hidden]{display:none}
-      #panel{pointer-events:auto;position:absolute;top:24px;right:24px;width:min(410px,calc(100vw - 32px));max-height:calc(100vh - 48px);overflow:auto;background:#111419;border:1px solid #363b45;border-radius:16px;box-shadow:0 18px 80px #000b;padding:18px}
-      header{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px} h1{font-size:20px;letter-spacing:-.7px;margin:0} .sub{font-size:11px;color:#939ca9;margin:6px 0 16px}
-      button,select,input{font:inherit} button{cursor:pointer;background:#272c34;color:#eef0f4;border:1px solid var(--border);border-radius:8px;padding:8px 11px;font-size:12px;font-weight:650} button:hover{border-color:var(--accent)}
-      button.primary{background:var(--accent);color:#171410;border-color:var(--accent)} .close{font-size:18px;line-height:20px;padding:3px 8px} .status{font-size:11px;color:#a8b8b0;padding:7px 8px;background:#1a2222;border-radius:7px;line-height:1.5;margin-bottom:12px}
-      nav{display:grid;grid-template-columns:repeat(3,1fr);gap:3px;padding:4px;background:#1b1f26;border-radius:10px;margin-bottom:14px} nav button{border:0;background:transparent;color:#9da6b4} nav button.active{background:#363e4b;color:#fff}
-      section[hidden]{display:none} h2{font-size:11px;color:#aab3c0;letter-spacing:.07em;margin:15px 0 8px;text-transform:uppercase}
-      .toggle{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid #242933}.toggle strong{font-size:13px;font-weight:600}.toggle small{display:block;color:#929ca9;font-size:11px;margin-top:3px}
-      input.switch{appearance:none;flex:none;width:36px;height:20px;background:#343b46;border-radius:12px;position:relative;cursor:pointer;margin:0} input.switch:after{content:"";position:absolute;left:3px;top:3px;width:14px;height:14px;border-radius:50%;background:#cbd2dc} input.switch:checked{background:var(--accent)} input.switch:checked:after{left:19px;background:#171410}
-      .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}
-      .field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:#b9c1cc}input[type=number],input[type=text],select{width:100%;border:1px solid var(--border);background:#1c2129;border-radius:7px;padding:8px;color:#f4f6fa;font-size:13px;outline:none}
-      input:focus,select:focus{border-color:#e3ba57} input:disabled,select:disabled,button:disabled{opacity:.42;cursor:not-allowed}.actions{display:flex;gap:8px;margin-top:12px}.actions button{flex:1}
-      .hint{color:#939ca9;font-size:11px;line-height:1.55;margin:9px 0}.notice{font-size:11px;color:#f4c453;line-height:1.5;min-height:18px;margin-top:12px}.coords{font-size:12px;color:#c2c9d4;font-variant-numeric:tabular-nums;padding:7px 0;white-space:pre-wrap}
-      footer{margin-top:12px;padding-top:12px;border-top:1px solid #252b34;display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#969faa} kbd{background:#252a32;color:#d0d5df;border:1px solid #353d49;padding:3px 6px;border-radius:5px;font:inherit}
-      #launcher{display:none}
-      #launcher[hidden],#touchFlight[hidden],#waypointToolbar[hidden],#waypointMarker[hidden]{display:none!important}
-      #waypointToolbar{pointer-events:auto;position:absolute;top:10px;left:50%;transform:translateX(-50%);background:#111419f2;border:1px solid #363b45;border-radius:12px;padding:8px 10px;max-width:calc(100vw - 24px);width:max-content;box-shadow:0 6px 24px #0005;text-align:center;z-index:3}
-      #waypointPrompt{font-size:12px;color:#f4c453;font-weight:650;margin-bottom:6px}
-      #waypointToolbar .actions{margin:0;gap:5px}
-      #waypointMarker{position:fixed;pointer-events:none;width:24px;height:24px;transform:translate(-50%,-50%);border:3px solid #fff;background:#19a8e7;border-radius:50%;box-shadow:0 1px 5px #000b;z-index:2}
-      #waypointMarker:after{content:"";position:absolute;inset:5px;border-radius:50%;background:#fff}
-      #launcher{pointer-events:auto;position:absolute;top:12px;left:12px;z-index:2;background:#171c24;color:#f4c453;border:1px solid #5b4b29;box-shadow:0 6px 24px #0007;border-radius:12px;padding:12px 14px;font-size:13px;font-weight:750;touch-action:manipulation}
-      #touchFlight{pointer-events:auto;position:absolute;right:12px;top:40%;display:flex;gap:6px;flex-direction:column;touch-action:none;user-select:none}
-      #touchFlight .altLabel{font-size:10px;text-align:center;color:#fff;text-shadow:0 1px 3px #000}
-      #touchFlight button{min-width:44px;min-height:44px;padding:4px;background:#1a202ae8;color:#f4c453;touch-action:none;user-select:none;font-size:17px}
+      :host{font-family:Inter,Segoe UI,system-ui,sans-serif;color:#f2f4f8;color-scheme:dark;--border:#2b3038;--accent:#f4c453;-webkit-text-size-adjust:100%}
+      *{box-sizing:border-box}
+      button,select,input{font:inherit}
+      #panel[hidden],#launcher[hidden],#touchFlight[hidden],#waypointToolbar[hidden],#waypointMarker[hidden]{display:none!important}
+      #panel{pointer-events:auto;position:absolute;top:max(12px, env(safe-area-inset-top));right:max(12px, env(safe-area-inset-right));width:min(430px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;background:#111419f2;border:1px solid #363b45;border-radius:18px;box-shadow:0 18px 80px #000b;padding:16px 16px calc(14px + env(safe-area-inset-bottom))}
+      :host(.lowg) #panel{box-shadow:none;background:#111419}
+      :host(.lowg) *,:host(.lowg) *::before,:host(.lowg) *::after{animation:none!important;transition:none!important;text-shadow:none!important;backdrop-filter:none!important}
+      :host(.lowg) button:active{transform:none}
+      header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:8px}
+      h1{font-size:21px;letter-spacing:-.7px;margin:0;line-height:1.1}
+      .sub{font-size:11px;color:#939ca9;margin:5px 0 0}
+      button{cursor:pointer;background:#272c34;color:#eef0f4;border:1px solid var(--border);border-radius:10px;padding:10px 13px;font-size:14px;font-weight:700;min-height:44px;touch-action:manipulation;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
+      button:hover{border-color:var(--accent)}
+      button:active{transform:scale(.97)}
+      button.primary{background:var(--accent);color:#171410;border-color:var(--accent)}
+      button.primary:active{background:#ffd76a}
+      button:disabled{opacity:.45;cursor:not-allowed;transform:none}
+      .close{font-size:22px;line-height:1;padding:4px 10px;min-height:40px;flex:none}
+      .status{font-size:11.5px;color:#a8b8b0;padding:9px 11px;background:#1a2222;border-radius:10px;line-height:1.5;margin-bottom:12px}
+      nav{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:4px;background:#1b1f26;border-radius:12px;margin-bottom:14px;position:sticky;top:-16px;z-index:2}
+      nav button{border:0;background:transparent;color:#9da6b4;min-height:40px;padding:8px 4px;font-size:13px;border-radius:9px}
+      nav button.active{background:#363e4b;color:#fff}
+      section[hidden]{display:none}
+      h2{font-size:11px;color:#aab3c0;letter-spacing:.07em;margin:18px 0 8px;text-transform:uppercase}
+      .toggle{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:54px;padding:8px 0;border-bottom:1px solid #242933}
+      .toggle strong{font-size:14px;font-weight:650}
+      .toggle small{display:block;color:#929ca9;font-size:11.5px;margin-top:3px;line-height:1.35}
+      input.switch{appearance:none;-webkit-appearance:none;flex:none;width:44px;height:26px;background:#343b46;border-radius:14px;position:relative;cursor:pointer;margin:0;transition:background .15s}
+      input.switch:after{content:"";position:absolute;left:3px;top:3px;width:20px;height:20px;border-radius:50%;background:#cbd2dc;transition:left .15s}
+      input.switch:checked{background:var(--accent)}
+      input.switch:checked:after{left:21px;background:#171410}
+      .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+      .grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+      .field{display:flex;flex-direction:column;gap:6px;font-size:12px;color:#b9c1cc}
+      input[type=number],input[type=text],select{width:100%;border:1px solid var(--border);background:#1c2129;border-radius:10px;padding:11px 10px;color:#f4f6fa;font-size:16px;outline:none;min-height:46px;touch-action:manipulation}
+      input[type=range]{width:100%;height:44px;accent-color:var(--accent);background:transparent;border:0;padding:0}
+      input:focus,select:focus{border-color:#e3ba57}
+      input:disabled,select:disabled{opacity:.45}
+      .actions{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+      .actions button{flex:1;min-width:100px}
+      .file{display:flex;flex-direction:column;gap:6px;font-size:12px;color:#b9c1cc;margin-bottom:4px}
+      input[type=file]{width:100%;border:1px dashed #444c59;background:#1a1f27;border-radius:10px;padding:12px;color:#f4f6fa;font-size:14px;min-height:46px}
+      .hint{color:#939ca9;font-size:11.5px;line-height:1.55;margin:9px 0}
+      .notice{font-size:12px;color:#f4c453;line-height:1.5;min-height:18px;margin-top:12px}
+      .coords{font-size:13px;color:#c2c9d4;font-variant-numeric:tabular-nums;padding:8px 0;white-space:pre-wrap}
+      footer{margin-top:14px;padding-top:12px;border-top:1px solid #252b34;display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:11.5px;color:#969faa}
+      kbd{background:#252a32;color:#d0d5df;border:1px solid #353d49;padding:3px 7px;border-radius:6px;font:inherit}
+      #launcher{display:block;pointer-events:auto;position:absolute;top:max(12px, env(safe-area-inset-top));left:max(12px, env(safe-area-inset-left));z-index:2;background:#171c24;color:#f4c453;border:1px solid #5b4b29;box-shadow:0 6px 24px #0007;border-radius:12px;padding:12px 16px;font-size:14px;font-weight:750;min-height:46px;touch-action:manipulation}
+      #touchFlight{pointer-events:auto;position:absolute;right:max(12px, env(safe-area-inset-right));top:38%;display:flex;gap:8px;flex-direction:column;touch-action:none;user-select:none;-webkit-user-select:none}
+      #touchFlight .altLabel{font-size:11px;text-align:center;color:#fff;text-shadow:0 1px 3px #000;background:#0a0e16b8;border-radius:8px;padding:4px 6px}
+      #touchFlight button{min-width:56px;min-height:56px;padding:4px;font-size:22px;background:#1a202ae8;color:#f4c453;touch-action:none;user-select:none}
       #touchFlight button:active{background:#f4c453;color:#171410}
-      @media (pointer:coarse),(hover:none){#launcher{display:block}}
-      @media(max-width:500px){#panel{right:12px;top:12px;max-height:calc(100vh - 24px)}}
+      #waypointToolbar{pointer-events:auto;position:absolute;top:max(10px, env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:#111419f2;border:1px solid #363b45;border-radius:14px;padding:10px 12px;max-width:calc(100vw - 24px);width:max-content;box-shadow:0 6px 24px #0005;text-align:center;z-index:3}
+      #waypointPrompt{font-size:13px;color:#f4c453;font-weight:650;margin-bottom:8px}
+      #waypointToolbar .actions{margin:0;gap:6px}
+      #waypointToolbar button{min-height:44px;font-size:13px}
+      #waypointMarker{position:fixed;pointer-events:none;width:26px;height:26px;transform:translate(-50%,-50%);border:3px solid #fff;background:#19a8e7;border-radius:50%;box-shadow:0 1px 5px #000b;z-index:2}
+      #waypointMarker:after{content:"";position:absolute;inset:5px;border-radius:50%;background:#fff}
+      .players{display:flex;flex-direction:column;gap:8px}
+      .player{display:flex;align-items:center;justify-content:space-between;gap:10px;background:#1a1f27;border:1px solid #2b3038;border-radius:12px;padding:9px 11px;min-height:56px}
+      .player .pname{font-size:14px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .player button{flex:none;min-height:42px;padding:8px 16px;font-size:13px}
+      @media (max-width:520px){
+        #panel{left:max(8px, env(safe-area-inset-left));right:max(8px, env(safe-area-inset-right));top:max(8px, env(safe-area-inset-top));width:auto;max-height:calc(100dvh - 16px);border-radius:20px;padding:14px 14px calc(14px + env(safe-area-inset-bottom))}
+        .grid.three{grid-template-columns:repeat(2,minmax(0,1fr))}
+        nav{top:-14px}
+      }
+      @media (prefers-reduced-motion:reduce){
+        #panel,#launcher,#touchFlight button{transition:none!important}
+      }
     </style>
     <button id="launcher" aria-label="Open taxi tools" aria-expanded="false">Taxi tools</button>
     <div id="touchFlight" hidden aria-label="Flight altitude controls">
       <button data-alt="1" aria-label="Increase altitude">↑</button>
-      <span class="altLabel" id="altLabel">0 m</span>
+      <span class="altLabel" id="altLabel" aria-live="polite">0 m</span>
       <button data-alt="-1" aria-label="Decrease altitude">↓</button>
     </div>
     <div id="waypointMarker" hidden aria-hidden="true"></div>
@@ -497,20 +747,33 @@
       <div class="actions"><button id="mapPickAgain">Move pin</button><button id="mapGoWaypoint" class="primary">Teleport</button><button id="mapCancelWaypoint">Cancel</button></div>
     </div>
     <div id="panel" hidden>
-      <header><h1>Taxi local tools</h1><button class="close" id="close" aria-label="Close">×</button></header>
-      <div class="sub">Camera &amp; private test controls</div><div class="status" id="status">Waiting for adapter…</div>
-      ${toggle("Private-session testing","privateTesting","Enable movement tools only when testing your authorized private session")}
-      <nav><button data-tab="camera" class="active">Camera</button><button data-tab="travel">Travel</button><button data-tab="test">Test</button></nav>
+      <header><div><h1>Taxi Tools</h1><div class="sub">Camera, performance &amp; test tools</div></div><button class="close" id="close" aria-label="Close">×</button></header>
+      <div class="status" id="status">Waiting for adapter…</div>
+      <nav>
+        <button data-tab="camera" class="active">Camera</button>
+        <button data-tab="travel">Travel</button>
+        <button data-tab="radio">Audio</button>
+        <button data-tab="test">Settings</button>
+      </nav>
       <section id="camera">
         ${toggle("Third-person","third","Exterior view and visual car model")}
         <h2>Camera &amp; size</h2><div class="grid">${row("Altitude (m)","height",.5)}${row("Distance (m)","distance",.5)}${row("Camera height (m)","cameraHeight",.5)}${row("Length ×","length",.1)}${row("Height ×","tall",.1)}${row("Width ×","width",.1)}</div>
-        <h2>Test flight</h2>${toggle("Fly mode","fly","Use normal driving controls · wheel or ↑/↓ changes altitude")}
+        <h2>Flight</h2>${toggle("Fly mode","fly","Use normal driving controls · wheel or ↑/↓ changes altitude")}
         <div class="grid">${row("Flight speed","flySpeed")}${row("Altitude step (m)","wheelStep",.5)}</div>
+        ${toggle("Altitude indicator","showHeight","Show the local height beside flight buttons")}
+        ${toggle("Flight boost","burn","35% more speed during private test flight")}
+        <h2>Performance</h2>
+        ${toggle("Lightweight menu","lowGraphics","Reduce menu effects and animations")}
+        ${toggle("Reduced render resolution","renderCapEnabled","Cap the game's internal rendering scale")}
+        <label class="field">Resolution cap <span id="renderScaleLabel">50%</span><input data-setting="renderScale" type="range" min=".4" max="1" step=".05"></label>
+        <div class="coords" id="renderInfo">Waiting for renderer…</div>
+        <div class="actions"><button id="nativeLow">Lowest game preset</button><button id="nativeAuto">Automatic</button></div>
+        <p class="hint">The native graphics buttons may reload the game. Lower resolution reduces image quality.</p>
       </section>
       <section id="travel" hidden>
         <h2>Collision mode</h2><select data-setting="collision"><option value="normal">Normal</option><option value="cars">Ignore cars</option><option value="all">No clip — keep ground</option></select>
         <h2>Position</h2><div class="coords" id="coords">Waiting for taxi…</div>
-        <div class="grid three"><label class="field">X<input id="x" type="number" step="any"></label><label class="field">Z<input id="z" type="number" step="any"></label><label class="field">Heading<input id="h" type="number" step="any" value="0"></label></div>
+        <div class="grid three"><label class="field">X<input id="x" type="number" step="any" inputmode="decimal"></label><label class="field">Z<input id="z" type="number" step="any" inputmode="decimal"></label><label class="field">Heading<input id="h" type="number" step="any" inputmode="decimal" value="0"></label></div>
         <div class="actions"><button id="copy">Use current</button><button id="teleport" class="primary">Teleport</button></div>
         <h2>Map waypoint</h2>
         <div class="coords" id="waypointStatus">No waypoint selected</div>
@@ -526,16 +789,28 @@
         <select id="playerResults" aria-label="Nearby matching taxis"><option value="">Search nearby taxis</option></select>
         <div class="actions"><button id="goPlayer">Teleport near taxi</button></div>
         <p class="hint">Only streets and taxis loaded by the current game are searched.</p>
+        <h2>Nearby test taxis</h2>
+        <div class="players" id="lobbyList"><p class="hint">No players nearby yet.</p></div>
+        <p class="hint">List is limited to loaded nearby taxis in private testing.</p>
         <h2>Landmarks</h2><select id="spawns"><option value="">Waiting for map…</option></select>
         <div class="actions"><button id="spawn">Go to landmark</button></div>
         <h2>Maps</h2><select id="maps"></select><div class="actions"><button id="mapGo">Open map</button><button id="mapTeleport">Map + teleport</button></div>
-        <p class="hint">Map changes navigate normally. Movement tools require local or opted-in private-session testing.</p>
+        <p class="hint">Map changes navigate normally. Travel tools require an authorized private session.</p>
+      </section>
+      <section id="radio" hidden>
+        <h2>Soundboard</h2>
+        <p class="hint">Pick a sound file for local playback on your device.</p>
+        <label class="file">Sound file<input id="soundFile" type="file" accept="audio/*"></label>
+        <div class="actions"><button id="soundPlay" class="primary">▶ Play</button><button id="soundPause">⏸ Pause</button><button id="soundRepeat" aria-pressed="false">🔁 Repeat</button></div>
+        <div class="grid"><label class="field">Volume<input id="soundVolume" data-setting="soundVolume" type="range" min="0" max="1" step="0.05"></label></div>
+        <div class="coords" id="soundStatus">No sound loaded</div>
+        <div class="actions"><button id="soundStop">■ Stop</button></div>
+        <p class="hint">Audio plays on your device only; it is not broadcast or connected to game radio or voice.</p>
       </section>
       <section id="test" hidden>
-        <h2>Standalone test values</h2><div class="grid">${row("Mock balance","balance")}</div>
-        ${toggle("Mock premium","mockPremium","Preview UI state only; no entitlement or feature access")}
-        <p class="hint">These values are separate from the game's saves, account balance and subscriptions.</p>
-        <div class="coords" id="preview"></div>
+        <h2>Session settings</h2>
+        ${toggle("Private-session testing","privateTesting","Enable movement tools only when testing an authorized private session")}
+        <p class="hint">Normal server accounts, subscriptions and queues are not modified.</p>
         <div class="actions"><button id="reset">Reset menu settings</button></div>
       </section>
       <div class="notice" id="notice"></div><footer><span>Settings save automatically</span><kbd>Right Shift</kbd></footer>
@@ -544,6 +819,8 @@
     const q = s => ui.querySelector(s);
     q("#close").onclick = show;
     q("#launcher").onclick = show;
+    q("#nativeLow").onclick=()=>chooseGraphics(false);
+    q("#nativeAuto").onclick=()=>chooseGraphics(true);
     q("#pickWaypoint").onclick=startWaypoint;
     q("#mapPickAgain").onclick=startWaypoint;
     q("#goWaypoint").onclick=q("#mapGoWaypoint").onclick=goWaypoint;
@@ -569,11 +846,13 @@
     });
     ui.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => {
       ui.querySelectorAll("[data-tab]").forEach(a => a.classList.toggle("active",a===b));
-      ui.querySelectorAll("section").forEach(s => s.hidden=s.id!==b.dataset.tab);
+      activeTab=b.dataset.tab;
+      ui.querySelectorAll("section").forEach(s => s.hidden=s.id!==activeTab);
+      refresh();
     });
     ui.querySelectorAll("[data-setting]").forEach(i => {
       i.onchange = () => set(i.dataset.setting, i.type==="checkbox"?i.checked:i.value);
-
+      if(i.dataset.setting==="soundVolume")i.oninput=i.onchange;
     });
     q("#copy").onclick = () => {
       if (!car()) return message("Waiting for the adapter.");
@@ -610,6 +889,24 @@
       if(!id)return message("Search and select a nearby taxi.");
       goPlayer(id);
     };
+    // Lobby list: one tap to drive over to a player.
+    q("#lobbyList").addEventListener("click", e => {
+      const btn = e.target?.closest?.("button[data-player]");
+      if (!btn) return;
+      goPlayerAny(btn.dataset.player);
+    });
+    // Soundboard: upload, play, pause, repeat.
+    q("#soundFile").addEventListener("change", e => {
+      const file = e.target.files && e.target.files[0];
+      if (file) loadSoundFile(file);
+    });
+    q("#soundPlay").onclick = soundPlay;
+    q("#soundPause").onclick = soundPause;
+    q("#soundStop").onclick = soundStop;
+    q("#soundRepeat").onclick = () => {
+      set("soundRepeat", !state.soundRepeat);
+      updateSoundUI();
+    };
     q("#spawn").onclick = () => {
       const value = q("#spawns").value, s=spots()[Number(value)];
       if (value !== "" && s) go(s[1],s[2],car()?.h||0);
@@ -633,13 +930,14 @@
       location.assign(item[2]);
     };
     q("#reset").onclick = () => {
-      Object.assign(state,defaults); stopAltitude(); waypoint=null;pickingWaypoint=false; save(); refresh(); message("Settings reset.");
+      Object.assign(state,defaults); stopAltitude(); soundStop(); waypoint=null;pickingWaypoint=false; save(); syncAll(); refresh(); message("Settings reset.");
     };
 
+    syncAll();
     refresh();
   }
   let lastSpawns, lastCity;
-  const setText = (el, value) => { if(el.textContent !== value) el.textContent = value; };
+  const setText = (el, value) => { if(el && el.textContent !== value) el.textContent = value; };
   function refresh() {
     if (!ui) return;
     const q=s=>ui.querySelector(s);
@@ -647,6 +945,7 @@
     q("#launcher").hidden=open||!!(canMove()&&bridge.map?.open&&(pickingWaypoint||validWaypoint()));
     if(bridge.map?.open)stopAltitude();
     updateWaypointUI();
+    q("#altLabel").hidden=!state.showHeight;
     setText(q("#altLabel"),Math.round(state.height)+" m");
     if (!open) return;
     for(const id of ["#teleport","#spawn","#mapTeleport","#goStreet","#goPlayer"]) q(id).disabled=!canMove();
@@ -657,12 +956,15 @@
     setText(q("#waypointStatus"),point?"X "+Math.round(point.x)+"   Z "+Math.round(point.z):"No waypoint selected");
     ui.querySelectorAll("[data-setting]").forEach(i=>{
       const k=i.dataset.setting;
-      if(["fly","flySpeed","wheelStep","collision"].includes(k))i.disabled=!canMove();
-      if(["balance","mockPremium"].includes(k))i.disabled=!local;
+      if(["fly","flySpeed","wheelStep","collision","burn"].includes(k))i.disabled=!canMove();
+      if(k==="renderScale")i.disabled=!state.renderCapEnabled;
       if(ui.activeElement===i) return;
-      const v=state[i.dataset.setting]; if(i.type==="checkbox"){if(i.checked!==!!v)i.checked=!!v;} else if(i.value!==String(v))i.value=v;
+      const v=state[i.dataset.setting];
+      if(i.type==="checkbox"){if(i.checked!==!!v)i.checked=!!v;}
+      else if(i.type==="range"){if(Number(i.value)!==Number(v))i.value=String(v);}
+      else if(i.value!==String(v))i.value=v;
     });
-    setText(q("#status"),(local?"LOCAL TEST":state.privateTesting?"PRIVATE TEST · manually enabled":"PUBLIC · visual controls only")+" · "+(bridge.car&&bridge.view?"Connected":"Waiting for game objects")+(lastError?" · "+lastError:""));
+    setText(q("#status"),(local?"LOCAL TEST":state.privateTesting?"PRIVATE TEST · manually enabled":"PUBLIC · visual/audio controls only")+" · "+(bridge.car&&bridge.view?"Connected":"Waiting for game objects")+(lastError?" · "+lastError:""));
     if(car()) setText(q("#coords"),`X ${car().x.toFixed(1)}   Z ${car().z.toFixed(1)}   H ${car().h.toFixed(2)}`);
     const source=bridge.city?.w?.spawns, map=city();
     if(source!==lastSpawns || map!==lastCity){
@@ -672,8 +974,13 @@
       list.forEach((s,i)=>q("#spawns").append(new Option(s[0],i)));
       q("#spawns").value=current;
     }
-    setText(q("#preview"),local?`Test balance: ${Number(state.balance).toLocaleString()} · Mock premium: ${state.mockPremium?"on":"off"}`:"Test values are available only on localhost.");
+    setText(q("#renderScaleLabel"),Math.round(state.renderScale*100)+"%");
+    const scale=paceControl?.pace?.scale;
+    setText(q("#renderInfo"),Number.isFinite(scale)?"Current internal scale: "+Math.round(scale*100)+"%":"Waiting for renderer…");
+    const hasGraphics=typeof bridge.graphics?.choose==="function"&&!!bridge.graphicsOptions?.CHOICES?.length;
+    q("#nativeLow").disabled=q("#nativeAuto").disabled=!hasGraphics;
+    if(activeTab==="travel")renderLobby();
+    if(activeTab==="radio")updateSoundUI();
   }
   if(document.readyState==="loading") document.addEventListener("DOMContentLoaded",mount,{once:true}); else mount();
 })();
-
