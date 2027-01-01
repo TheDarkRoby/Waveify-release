@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Taxi Local Tools (Mobile & Desktop)
 // @namespace    local.taxi.devtools
-// @version      2.1.0
+// @version      2.1.1
 // @description  Camera, graphics, local audio and authorized private-session movement tools.
 // @match        https://www.tarifas.cab/*
 // @match        https://tarifas.cab/*
@@ -74,7 +74,7 @@
   let altitudeTimer = null;
   const stopAltitude = () => { clearInterval(altitudeTimer); altitudeTimer = null; };
   const installed = new WeakSet();
-  let ui, hostEl = null, open = false, activeTab="camera", mesh, meshGeo, ownerView, lastError = "";
+  let ui, hostEl = null, open = false, activeTab="camera", mesh, meshGeo, ownerScene, ownerModel, ownerGeometry, lastError = "";
   let waypoint = null, pickingWaypoint = false;
   let pending = null;
   try { pending = JSON.parse(sessionStorage.getItem(STORE + ":destination") || "null"); } catch {}
@@ -470,24 +470,54 @@
       this.settle?.(dt);
     };
   }
+  // Keep the exterior in the active world scene, separate from the traffic
+  // pool. The pool's instance count and buffers belong to the native renderer.
+  function disposeExterior() {
+    if (mesh) {
+      mesh.visible = false;
+      ownerScene?.remove(mesh);
+      mesh.dispose?.();
+      meshGeo?.dispose();
+    }
+    mesh = meshGeo = ownerScene = ownerModel = ownerGeometry = undefined;
+  }
   function buildMesh(view) {
-    if (mesh && ownerView === view) return mesh;
     const model = bridge.model || bridge.traffic?.pools?.[0]?.list?.[0];
-    if (!model?.geo || !model.mesh || !view.scene) return null;
-    if (mesh) { ownerView?.scene?.remove(mesh); meshGeo?.dispose(); }
-    const geo = model.geo.clone();
-    const paint = bridge.paint?.toArray?.() || [.81,.55,.055];
-    const PA = geo.attributes?.iPaint?.constructor, SA = geo.attributes?.iState?.constructor;
+    const source = model?.mesh, geometry = model?.geo || source?.geometry;
+    if (!geometry || !source || !source.material || !view.scene) {
+      disposeExterior();
+      return null;
+    }
+    if (mesh && (ownerScene !== view.scene || ownerModel !== source || ownerGeometry !== geometry)) {
+      disposeExterior();
+    }
+    if (mesh) {
+      // The native renderer may detach objects or replace materials on a reload.
+      if (mesh.parent !== view.scene) view.scene.add(mesh);
+      mesh.material = source.material;
+      mesh.layers.mask = source.layers.mask;
+      return mesh;
+    }
+    const PA = geometry.attributes?.iPaint?.constructor, SA = geometry.attributes?.iState?.constructor;
     if (!PA || !SA) return null;
-    geo.setAttribute("iPaint", new PA(new Float32Array(paint), 3));
-    geo.setAttribute("iState", new SA(new Float32Array([0,0,0,1]), 4));
-    mesh = new model.mesh.constructor(geo, model.mesh.material, 1);
-    mesh.frustumCulled = false;
-    mesh.layers.mask = model.mesh.layers.mask;
-    mesh.visible = false;
-    view.scene.add(mesh);
-    meshGeo = geo; ownerView = view;
-    return mesh;
+    const geo = geometry.clone();
+    try {
+      const paint = bridge.paint?.toArray?.() || [.81,.55,.055];
+      geo.setAttribute("iPaint", new PA(new Float32Array(paint), 3));
+      geo.setAttribute("iState", new SA(new Float32Array([0,0,0,1]), 4));
+      const exterior = new source.constructor(geo, source.material, 1);
+      exterior.count = 1;
+      exterior.frustumCulled = false;
+      exterior.layers.mask = source.layers.mask;
+      exterior.visible = false;
+      view.scene.add(exterior);
+      mesh = exterior; meshGeo = geo; ownerScene = view.scene;
+      ownerModel = source; ownerGeometry = geometry;
+      return mesh;
+    } catch (e) {
+      geo.dispose();
+      throw e;
+    }
   }
   function installView(view) {
     if (!view || installed.has(view) || typeof view.render !== "function") return;
@@ -495,40 +525,81 @@
     const render = view.render;
     let target, scale, matrix;
     view.render = function (...args) {
-      const c = car(), cam = this.camera || bridge.camera, cabin = this.cabin || bridge.cabin;
-      if (c?.pos && cam) {
+      const self = this, c = car(), cam = self.camera || bridge.camera, cabin = self.cabin || bridge.cabin;
+      const ext = state.third || (canMove() && state.fly);
+      if (mesh) mesh.visible = false;
+      if (!c?.pos || !cam || (!ext && state.height === 0)) return render.apply(self,args);
+      let cabinWasVisible, cabinHidden = false;
+      const applyCamera = () => {
         try {
-          const ext = state.third || (canMove() && state.fly);
-          const exterior = ext ? buildMesh(this) : mesh;
-          if (exterior) exterior.visible = ext;
-          if (cabin) cabin.visible = !ext;
           if (ext) {
-            target ??= c.pos.clone();
-            target.set(c.pos.x,c.pos.y+state.height,c.pos.z);
-            if (exterior) {
-              scale ??= c.pos.clone();
-              scale.set(state.length, state.tall, state.width);
-              matrix ??= new exterior.matrix.constructor();
-              matrix.compose(target, c.quat, scale);
-              exterior.setMatrixAt(0, matrix);
-              exterior.instanceMatrix.needsUpdate = true;
+            // Use the freshly settled world position after place(), not a
+            // previous frame's camera or a network position.
+            if (![c.x,c.z,c.pos.y,c.h].every(Number.isFinite) || !c.quat)
+              throw new Error("Waiting for car position");
+            const exterior = buildMesh(self);
+            if (!exterior) {
+              lastError = "Waiting for exterior car model";
+              return;
             }
-            cam.position.set(target.x - Math.cos(c.h)*state.distance,
-              target.y + state.cameraHeight, target.z - Math.sin(c.h)*state.distance);
-            cam.lookAt(target.x, target.y + state.tall, target.z);
+            target ??= c.pos.clone();
+            target.set(c.x,c.pos.y+state.height,c.z);
+            scale ??= c.pos.clone();
+            scale.set(state.length, state.tall, state.width);
+            matrix ??= new exterior.matrix.constructor();
+            matrix.compose(target,c.quat,scale);
+            exterior.setMatrixAt(0,matrix);
+            exterior.instanceMatrix.needsUpdate = true;
+
+            cam.position.set(target.x-Math.cos(c.h)*state.distance,
+              target.y+state.cameraHeight,target.z-Math.sin(c.h)*state.distance);
+            cam.lookAt(target.x,target.y+state.tall,target.z);
             cam.updateMatrixWorld(true);
-          } else if (state.height !== 0) {
+            exterior.visible = true;
+
+            // Do not hide the interior until the exterior is ready. Restore the
+            // game's own visibility setting when the render pass finishes.
+            if (cabin && !cabinHidden) {
+              cabinWasVisible = cabin.visible;
+              cabin.visible = false;
+              cabinHidden = true;
+            }
+          } else {
             cam.position.y += state.height;
             cam.updateMatrixWorld(true);
           }
           lastError = "";
-        } catch (e) { lastError = String(e.message || e); }
+        } catch(e) {
+          if(mesh)mesh.visible=false;
+          lastError=String(e.message||e);
+        }
+      };
+      // The native render(dt, callbacks, ...) calls callbacks.before() which
+      // resets the camera pose. Apply our view AFTER that callback and before
+      // the game's world, mirror, depth and cabin passes.
+      const callbacks = args[1];
+      try {
+        if (callbacks && typeof callbacks === "object") {
+          args[1] = {
+            ...callbacks,
+            before(...beforeArgs) {
+              callbacks.before?.apply(callbacks,beforeArgs);
+              applyCamera();
+            }
+          };
+        } else {
+          // Manual/test adapters that do not use the game's callback contract.
+          applyCamera();
+        }
+        return render.apply(self,args);
+      } finally {
+        if (cabinHidden) cabin.visible = cabinWasVisible;
       }
-      return render.apply(this, args);
     };
   }
   function connect(part) {
     if(part.map && part.map!==bridge.map){waypoint=null;pickingWaypoint=false;}
+    if (part.view && part.view !== bridge.view) disposeExterior();
     Object.assign(bridge, part);
     installCar(bridge.car); installView(bridge.view); installMap(bridge.map);
     // Keep the friendly extras in step with the freshly connected game objects.
@@ -760,7 +831,7 @@
         <h2>Camera &amp; size</h2><div class="grid">${row("Altitude (m)","height",.5)}${row("Distance (m)","distance",.5)}${row("Camera height (m)","cameraHeight",.5)}${row("Length ×","length",.1)}${row("Height ×","tall",.1)}${row("Width ×","width",.1)}</div>
         <h2>Flight</h2>${toggle("Fly mode","fly","Use normal driving controls · wheel or ↑/↓ changes altitude")}
         <div class="grid">${row("Flight speed","flySpeed")}${row("Altitude step (m)","wheelStep",.5)}</div>
-        ${toggle("Altitude indicator","showHeight","Show the local height beside flight buttons")}
+        ${toggle("Altitude indicator","showHeight","Show your local height beside flight buttons (not sent to other players)")}
         ${toggle("Flight boost","burn","35% more speed during private test flight")}
         <h2>Performance</h2>
         ${toggle("Lightweight menu","lowGraphics","Reduce menu effects and animations")}
