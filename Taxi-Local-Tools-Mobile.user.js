@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Taxi Local Tools (Mobile & Desktop)
 // @namespace    local.taxi.devtools
-// @version      2.2.0
+// @version      2.2.1
 // @description  Camera, graphics, local NPC formations, local audio and authorized private-session movement tools.
 // @match        https://www.tarifas.cab/*
 // @match        https://tarifas.cab/*
@@ -303,32 +303,69 @@
     if (!result) return message("Street segment is no longer loaded. Search again.");
     return go(...result.point);
   }
-  function nearbyPlayers(term = "") {
-    const c = car(), others = bridge.traffic?.others;
-    if (!c || !Array.isArray(others)) return [];
-    const query = String(term).trim().replace(/^#/, "");
-    const results=[];
-    for (const p of others) {
-      if (!p || p.gone || p.licence==null || ![p.x,p.z,p.h].every(Number.isFinite)) continue;
-      const id=String(p.licence);
-      if (!/^\d+$/.test(id) || !id.includes(query)) continue;
-      const dist=Math.hypot(p.x-c.x,p.z-c.z);
-      if (dist<650) results.push({id,dist,x:p.x,z:p.z,h:p.h});
+  // The native map receives the same live cab collection used to draw
+  // its markers, including cabs beyond the loaded nearby-traffic range.
+  function mapTaxiSource() {
+    const map=bridge.map;
+    return map?.cabs && typeof map.cabs.values==="function" ? map.cabs : null;
+  }
+  function loadPlayerMap() {
+    if(!canMove())return message("Enable private-session testing first.");
+    const map=bridge.map;
+    if(!map || typeof map.toggle!=="function")return message("Waiting for the in-game map.");
+    if(map.here)return message("Close the current map dialog first.");
+    if(open)show();
+    try {
+      if(!map.open)map.toggle(true);
+      refresh();
+      return true;
+    } catch(e) {
+      if(!open)show();
+      message("Could not open map: "+String(e.message||e));
     }
-    return results.sort((a,b)=>Number(b.id===query)-Number(a.id===query)||a.dist-b.dist).slice(0,50);
+  }
+  function nearbyPlayers(term = "") {
+    if(!canMove())return [];
+    const c=car();
+    if(!c||![c.x,c.z].every(Number.isFinite))return [];
+    const map=bridge.map, mapped=mapTaxiSource();
+    const query=String(term).trim().replace(/^#/,"");
+    const results=new Map();
+    const add=(p,source)=>{
+      if(!p||p.gone||p.licence==null||![p.x,p.z,p.h].every(Number.isFinite))return;
+      if(Array.isArray(p.track)&&p.track.length===0)return;
+      const id=String(p.licence);
+      if(!/^\d+$/.test(id)||!id.includes(query)||results.has(id))return;
+      if(c.licence!=null&&String(c.licence)===id)return;
+      const dist=Math.hypot(p.x-c.x,p.z-c.z);
+      if(source==="nearby"&&dist>=650)return;
+      results.set(id,{id,dist,x:p.x,z:p.z,h:p.h,source});
+    };
+    // Prefer already loaded taxis when the two collections overlap.
+    const others=bridge.traffic?.others;
+    if(Array.isArray(others))for(const p of others)add(p,"nearby");
+    // Match the native map's visibility filter; do not query hidden data or
+    // change the user's map settings, subscription, or server permissions.
+    if(mapped)for(const p of mapped.values()){
+      if(map.atlas?.only==="mate"&&!map.pals?.has?.(p?.licence))continue;
+      add(p,"map");
+    }
+    // Search all known markers first; cap only the display list for mobile UI.
+    return [...results.values()].sort((a,b)=>
+      Number(b.id===query)-Number(a.id===query)||a.dist-b.dist).slice(0,50);
   }
   function goPlayer(id) {
     if (!canMove()) return message("Enable private-session testing first.");
     const p = nearbyPlayers(String(id)).find(p=>p.id===String(id));
-    if (!p) return message("Taxi is no longer nearby. Search again.");
+    if (!p) return message("Taxi is no longer nearby or on the map. Search again.");
     return go(p.x-10*Math.cos(p.h),p.z-10*Math.sin(p.h),p.h);
   }
 
   // ------------------------------------------------------- lobby player buttons
-  // Everyone in the lobby, each with a friendly one-tap Teleport button.
+  // Nearby and currently mapped taxis, with private-test travel buttons.
   function lobbyPlayers() {
     if(!canMove())return [];
-    return nearbyPlayers().map(p=>({...p,label:"Taxi #"+p.id}));
+    return nearbyPlayers().map(p=>({...p,label:"Taxi #"+p.id+(p.source==="map"?" · map":"")}));
   }
   function goPlayerAny(id) { return goPlayer(id); }
   let lobbySig = "";
@@ -337,13 +374,13 @@
     const el = ui.querySelector("#lobbyList");
     if (!el) return;
     const list = lobbyPlayers();
-    const sig = (canMove()?"test:":"locked:")+list.map(p => p.id).join("|");
+    const sig = (canMove()?"test:":"locked:")+list.map(p => p.id+":"+p.source).join("|");
     if (sig === lobbySig) return;
     lobbySig = sig;
     if (!list.length) {
       const empty = document.createElement("p");
       empty.className = "hint";
-      empty.textContent = canMove()?"No players nearby yet.":"Enable authorized private-session testing first.";
+      empty.textContent = canMove()?"No taxis visible yet. Open the map to load its taxi markers.":"Enable authorized private-session testing first.";
       el.replaceChildren(empty);
       return;
     }
@@ -811,7 +848,7 @@
   } catch { /* Manual attach remains available for changed builds. */ }
 
   window.TaxiLocalTools = {
-    state, set, connect, teleport: go, searchStreets, nearbyPlayers, goStreet, goPlayer,
+    state, set, connect, teleport: go, searchStreets, nearbyPlayers, loadPlayerMap, goStreet, goPlayer,
     startWaypoint, goWaypoint, clearWaypoint, chooseGraphics, spawnFormation, clearFormation,
     get formationActive(){return formationActive;},
     // Friendly extras for anyone who wants to call them directly.
@@ -982,15 +1019,16 @@
         <div class="actions"><button id="findStreet">Find streets</button></div>
         <select id="streetResults" aria-label="Matching streets"><option value="">Search loaded streets</option></select>
         <div class="actions"><button id="goStreet">Teleport to street</button></div>
-        <h2>Nearby taxis</h2>
-        <label class="field">Taxi number<input id="playerQuery" type="text" inputmode="numeric" placeholder="All nearby taxis" autocomplete="off"></label>
-        <div class="actions"><button id="findPlayer">Find nearby taxis</button></div>
-        <select id="playerResults" aria-label="Nearby matching taxis"><option value="">Search nearby taxis</option></select>
+        <h2>Map taxi search</h2>
+        <label class="field">Taxi number<input id="playerQuery" type="text" inputmode="numeric" placeholder="All visible taxis" autocomplete="off"></label>
+        <div class="actions"><button id="findPlayer">Find taxis</button><button id="loadPlayerMap">Open map</button></div>
+        <select id="playerResults" aria-label="Matching taxis"><option value="">Search visible taxis</option></select>
         <div class="actions"><button id="goPlayer">Teleport near taxi</button></div>
-        <p class="hint">Only streets and taxis loaded by the current game are searched.</p>
-        <h2>Nearby test taxis</h2>
-        <div class="players" id="lobbyList"><p class="hint">No players nearby yet.</p></div>
-        <p class="hint">List is limited to loaded nearby taxis in private testing.</p>
+        <div class="coords" id="playerMapStatus">Open the map to load taxi markers.</div>
+        <p class="hint">Uses nearby taxis and the game's own visible map markers. Close the map and reopen Taxi Tools to search.</p>
+        <h2>Test taxis</h2>
+        <div class="players" id="lobbyList"><p class="hint">No taxis visible yet.</p></div>
+        <p class="hint">Shows up to 50 results; search by taxi number to find distant map taxis.</p>
         <h2>Landmarks</h2><select id="spawns"><option value="">Waiting for map…</option></select>
         <div class="actions"><button id="spawn">Go to landmark</button></div>
         <h2>Maps</h2><select id="maps"></select><div class="actions"><button id="mapGo">Open map</button><button id="mapTeleport">Map + teleport</button></div>
@@ -1089,16 +1127,17 @@
       if(!id)return message("Search and select a street.");
       goStreet(searchedStreet,id);
     };
+    q("#loadPlayerMap").onclick=loadPlayerMap;
     q("#findPlayer").onclick = () => {
       const results=nearbyPlayers(q("#playerQuery").value), select=q("#playerResults");
-      select.replaceChildren(new Option(results.length?"Select taxi":"No nearby matching taxis",""));
-      for(const p of results) select.append(new Option("Taxi #"+p.id+" · "+Math.round(p.dist)+" m",p.id));
+      select.replaceChildren(new Option(results.length?"Select taxi":"No matching visible taxis",""));
+      for(const p of results) select.append(new Option("Taxi #"+p.id+" · "+Math.round(p.dist)+" m"+(p.source==="map"?" · map":""),p.id));
       if(results.length)select.selectedIndex=1;
-      message(results.length?results.length+" matching nearby taxis.":"No matching taxis nearby.");
+      message(results.length?results.length+" matching visible taxis.":"No matching taxis. Open the map to load more markers.");
     };
     q("#goPlayer").onclick = () => {
       const id=q("#playerResults").value;
-      if(!id)return message("Search and select a nearby taxi.");
+      if(!id)return message("Search and select a taxi.");
       goPlayer(id);
     };
     // Lobby list: one tap to drive over to a player.
@@ -1160,7 +1199,9 @@
     q("#altLabel").hidden=!state.showHeight;
     setText(q("#altLabel"),Math.round(state.height)+" m");
     if (!open) return;
-    for(const id of ["#teleport","#spawn","#mapTeleport","#goStreet","#goPlayer"]) q(id).disabled=!canMove();
+    for(const id of ["#teleport","#spawn","#mapTeleport","#goStreet","#goPlayer","#findPlayer"]) q(id).disabled=!canMove();
+    q("#loadPlayerMap").disabled=!canMove()||typeof bridge.map?.toggle!=="function";
+    setText(q("#playerMapStatus"),mapTaxiSource()?"Map markers available · native map filter respected":"Open the map to load taxi markers.");
     const point=validWaypoint();
     q("#pickWaypoint").disabled=!canMove()||!bridge.map?.known;
     q("#goWaypoint").disabled=!canMove()||!point;
