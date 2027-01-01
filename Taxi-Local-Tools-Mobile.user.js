@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Taxi Local Tools (Mobile & Desktop)
 // @namespace    local.taxi.devtools
-// @version      2.1.1
-// @description  Camera, graphics, local audio and authorized private-session movement tools.
+// @version      2.2.0
+// @description  Camera, graphics, local NPC formations, local audio and authorized private-session movement tools.
 // @match        https://www.tarifas.cab/*
 // @match        https://tarifas.cab/*
 // @match        http://localhost/*
@@ -36,7 +36,8 @@
     length: 1, tall: 1, width: 1, collision: "normal",
     fly: false, flySpeed: 30, wheelStep: 5, privateTesting: false,
     lowGraphics: lowGfxDefault, renderCapEnabled: lowGfxDefault, renderScale: .50,
-    showHeight: true, burn: false, soundRepeat: false, soundVolume: .8
+    showHeight: true, burn: false, soundRepeat: false, soundVolume: .8,
+    npcShape: "circle", npcCount: 12, npcRadius: 4, npcFollow: true
   };
   const finite = (v, fallback, min, max) => {
     const n = Number(v);
@@ -54,10 +55,13 @@
     height: [-300, 2000], distance: [3, 300], cameraHeight: [1, 200],
     length: [.1, 10], tall: [.1, 10], width: [.1, 10],
     flySpeed: [1, 300], wheelStep: [.1, 100], renderScale: [.40, 1],
-    soundVolume: [0, 1]
+    soundVolume: [0, 1], npcCount: [4,24], npcRadius: [2.5,20]
   };
   for (const [k, [lo, hi]] of Object.entries(bounds)) state[k] = finite(state[k], defaults[k], lo, hi);
   if (!["normal", "cars", "all"].includes(state.collision)) state.collision = "normal";
+  if (!["circle","square","dome"].includes(state.npcShape)) state.npcShape = defaults.npcShape;
+  state.npcCount = Math.round(state.npcCount);
+  state.npcFollow = state.npcFollow !== false;
   state.privateTesting = state.privateTesting === true;
   state.renderCapEnabled = state.renderCapEnabled === true;
   state.lowGraphics = state.lowGraphics === true;
@@ -140,12 +144,15 @@
   function set(k, value) {
     if (!canMove() && ["fly","collision","burn"].includes(k)) return;
     if (k === "privateTesting") value = value === true;
-    if (["third","lowGraphics","renderCapEnabled","showHeight","burn","soundRepeat","fly"].includes(k)) value = value === true;
+    if (["third","lowGraphics","renderCapEnabled","showHeight","burn","soundRepeat","fly","npcFollow"].includes(k)) value = value === true;
     if (bounds[k]) value = finite(value, defaults[k], ...bounds[k]);
     if (k === "collision" && !["normal","cars","all"].includes(value)) return;
+    if (k === "npcShape" && !["circle","square","dome"].includes(value)) return;
+    if (k === "npcCount") value = Math.round(value);
     if (!Object.hasOwn(defaults, k)) return;
     if (state[k] === value) return;
     state[k] = value;
+    if (k === "npcFollow" && !value && formationActive) formationAnchor = captureFormationAnchor();
     if (!canMove()) { state.fly = false; state.collision = "normal"; state.burn=false; waypoint = null; pickingWaypoint = false; }
     if (!state.fly) stopAltitude();
     // Keep the extras and the soundboard in step with the new setting.
@@ -404,6 +411,7 @@
     updateSoundUI();
   }
   window.addEventListener("pagehide",()=>{
+    disposeFormation();
     if(audio){audio.pause();audio.removeAttribute?.("src");audio.load?.();}
     if(soundUrl){URL.revokeObjectURL(soundUrl);soundUrl=null;soundName="";}
   });
@@ -470,6 +478,112 @@
       this.settle?.(dt);
     };
   }
+  // Decorative pedestrians are drawn in a separate native instanced mesh.
+  // Never insert them into traffic, walkers, encounters, passengers or saves.
+  let formationActive = false, formationAnchor = null, formationPool = null;
+  let formationScene = null, formationSource = null, formationGeometry = null, formationError = "";
+  const formationActors = [];
+  function formationReady() {
+    const p = bridge.people?.pool, r = bridge.peopleRender;
+    return !!(p?.geo && p.mesh?.material && r &&
+      [r.look,r.pool,r.place,r.commit].every(f=>typeof f==="function") &&
+      bridge.view?.scene && car());
+  }
+  function captureFormationAnchor() {
+    const c=car();
+    if (!c || ![c.x,c.z,c.h].every(Number.isFinite)) return null;
+    const raised = state.third || (canMove() && state.fly);
+    return {x:c.x,z:c.z,h:c.h,y:finite(c.pos?.y,0,-1e6,1e6),lift:raised?state.height:0};
+  }
+  function disposeFormation() {
+    if (formationPool) {
+      formationPool.mesh.visible=false;
+      formationScene?.remove(formationPool.mesh);
+      formationPool.mesh.dispose?.();
+      formationPool.geo?.dispose?.();
+    }
+    formationPool=formationScene=formationSource=formationGeometry=null;
+  }
+  function spawnFormation() {
+    if (!formationReady()) return message("Waiting for the local pedestrian renderer.");
+    const anchor=captureFormationAnchor();
+    if (!anchor) return message("Waiting for your taxi position.");
+    formationActive=true;
+    formationAnchor=anchor;
+    formationError="";
+    message("Local formation enabled.");
+    refresh();
+    return true;
+  }
+  function clearFormation() {
+    formationActive=false;
+    formationAnchor=null;
+    formationActors.length=0;
+    formationError="";
+    disposeFormation();
+    refresh();
+  }
+  function formationOffset(index,count,radius,shape) {
+    const t=index/count;
+    if(shape==="square") {
+      const side=Math.floor(t*4), u=t*4-side;
+      const coords=[[-1+2*u,-1],[1,-1+2*u],[1-2*u,1],[-1,1-2*u]][side];
+      return [coords[0]*radius,0,coords[1]*radius];
+    }
+    if(shape==="dome"){
+      // Distribute points over the upper hemisphere, keeping them above ground.
+      const rise=(index+.5)/count, angle=index*Math.PI*(3-Math.sqrt(5));
+      const ring=radius*Math.sqrt(1-rise*rise);
+      return [Math.cos(angle)*ring,rise*radius,Math.sin(angle)*ring];
+    }
+    const a=2*Math.PI*t;
+    return [Math.cos(a)*radius,0,Math.sin(a)*radius];
+  }
+  function renderFormation(view) {
+    if (!formationActive || view!==bridge.view) return;
+    if (!formationReady() || !view.scene) {
+      disposeFormation();
+      return;
+    }
+    const anchor=state.npcFollow?captureFormationAnchor():formationAnchor;
+    if (!anchor) return;
+    const p=bridge.people, source=p.pool, api=bridge.peopleRender;
+    try {
+      if(formationPool && (formationScene!==view.scene || formationSource!==source || formationGeometry!==source.geo)) disposeFormation();
+      if(!formationPool){
+        // The game's pool factory clones the original pedestrian geometry and
+        // allocates independent instance attributes, bounded to 24 models.
+        formationPool=api.pool(source.geo,source.mesh.material,bounds.npcCount[1]);
+        formationPool.mesh.visible=false;
+        formationScene=view.scene;formationSource=source;formationGeometry=source.geo;
+        formationScene.add(formationPool.mesh);
+      }
+      if(formationPool.mesh.parent!==view.scene)view.scene.add(formationPool.mesh);
+      formationPool.mesh.material=source.mesh.material;
+      const count=state.npcCount, radius=state.npcRadius, angle=anchor.h;
+      const cos=Math.cos(angle), sin=Math.sin(angle);
+      for(let i=0;i<count;i++){
+        const [dx,dy,dz]=formationOffset(i,count,radius,state.npcShape);
+        const x=anchor.x+dx*cos-dz*sin, z=anchor.z+dx*sin+dz*cos;
+        const ground=Number(p.city?.H?.(x,z));
+        const base=anchor.lift!==0?anchor.y+anchor.lift:
+          Number.isFinite(ground)?ground+.14*!!p.nav?.offRoad?.(x,z):anchor.y;
+        const actor=formationActors[i]??(formationActors[i]={
+          look:api.look(),h:0,x:0,z:0,stride:0,phase:0,wave:0,umbrella:false
+        });
+        actor.x=x;actor.z=z;actor.h=Math.atan2(anchor.z-z,anchor.x-x);
+        api.place(formationPool,i,actor,base+dy);
+      }
+      api.commit(formationPool,count);
+      formationError="";
+    }catch(e){
+      // A changed game build must not break normal gameplay or retry endlessly.
+      formationActive=false;
+      formationError="Formation renderer unavailable: "+String(e.message||e);
+      disposeFormation();
+    }
+  }
+
   // Keep the exterior in the active world scene, separate from the traffic
   // pool. The pool's instance count and buffers belong to the native renderer.
   function disposeExterior() {
@@ -526,6 +640,7 @@
     let target, scale, matrix;
     view.render = function (...args) {
       const self = this, c = car(), cam = self.camera || bridge.camera, cabin = self.cabin || bridge.cabin;
+      renderFormation(self);
       const ext = state.third || (canMove() && state.fly);
       if (mesh) mesh.visible = false;
       if (!c?.pos || !cam || (!ext && state.height === 0)) return render.apply(self,args);
@@ -599,7 +714,8 @@
   }
   function connect(part) {
     if(part.map && part.map!==bridge.map){waypoint=null;pickingWaypoint=false;}
-    if (part.view && part.view !== bridge.view) disposeExterior();
+    if (part.view && part.view !== bridge.view) { disposeExterior(); disposeFormation(); }
+    if (part.people && part.people !== bridge.people) { disposeFormation(); formationActors.length=0; }
     Object.assign(bridge, part);
     installCar(bridge.car); installView(bridge.view); installMap(bridge.map);
     // Keep the friendly extras in step with the freshly connected game objects.
@@ -619,7 +735,7 @@
 
   // The uploaded game's modules expose different constructors. Capture their
   // objects at startup, without fetching scripts or accessing network APIs.
-  const modules = new Map([[341828,["U","car"]],[337753,["f","view"]],[296139,["f","traffic"]],[60434,["I","map"]],[877478,["S","graphics"]]]);
+  const modules = new Map([[341828,["U","car"]],[337753,["f","view"]],[296139,["f","traffic"]],[60434,["I","map"]],[877478,["S","graphics"]],[532432,["f","people"]]]);
   const patchedFactories = new WeakSet(), patchedQueues = new WeakSet();
   function patchFactory(fn, [exportName, kind]) {
     if (patchedFactories.has(fn)) return fn;
@@ -631,6 +747,15 @@
           for (let i=0; i<exports.length-2; i++) {
             if (exports[i] !== exportName || exports[i+1] !== 0 || typeof exports[i+2] !== "function") continue;
             const Klass = exports[i+2];
+            // Module 532432 exposes the neutral pedestrian look and native
+            // pool/draw helpers in the same exports array as its constructor.
+            let peopleRender;
+            if(kind==="people"){
+              const get=name=>{
+                for(let j=0;j<exports.length-2;j+=3)if(exports[j]===name && exports[j+1]===0)return exports[j+2];
+              };
+              peopleRender={look:get("D"),pool:get("F"),place:get("J"),commit:get("K")};
+            }
             exports[i+2] = new Proxy(Klass, {
               construct(target, argv, newTarget) {
                 const obj = Reflect.construct(target, argv, newTarget);
@@ -640,6 +765,7 @@
                   try { part.paint = ctx.i(110528).E; } catch {}
                 }
                 if(kind==="graphics"){try{part.graphicsOptions=ctx.i(945205);}catch{}}
+                if(kind==="people")part.peopleRender=peopleRender;
                 connect(part);
                 return obj;
               }
@@ -686,7 +812,8 @@
 
   window.TaxiLocalTools = {
     state, set, connect, teleport: go, searchStreets, nearbyPlayers, goStreet, goPlayer,
-    startWaypoint, goWaypoint, clearWaypoint, chooseGraphics,
+    startWaypoint, goWaypoint, clearWaypoint, chooseGraphics, spawnFormation, clearFormation,
+    get formationActive(){return formationActive;},
     // Friendly extras for anyone who wants to call them directly.
     goPlayerAny, lobbyPlayers, loadSoundFile, soundPlay, soundPause, soundStop,
     get soundName() { return soundName; },
@@ -754,7 +881,7 @@
       button:disabled{opacity:.45;cursor:not-allowed;transform:none}
       .close{font-size:22px;line-height:1;padding:4px 10px;min-height:40px;flex:none}
       .status{font-size:11.5px;color:#a8b8b0;padding:9px 11px;background:#1a2222;border-radius:10px;line-height:1.5;margin-bottom:12px}
-      nav{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:4px;background:#1b1f26;border-radius:12px;margin-bottom:14px;position:sticky;top:-16px;z-index:2}
+      nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;padding:4px;background:#1b1f26;border-radius:12px;margin-bottom:14px;position:sticky;top:-16px;z-index:2}
       nav button{border:0;background:transparent;color:#9da6b4;min-height:40px;padding:8px 4px;font-size:13px;border-radius:9px}
       nav button.active{background:#363e4b;color:#fff}
       section[hidden]{display:none}
@@ -823,6 +950,7 @@
       <nav>
         <button data-tab="camera" class="active">Camera</button>
         <button data-tab="travel">Travel</button>
+        <button data-tab="npc">NPCs</button>
         <button data-tab="radio">Audio</button>
         <button data-tab="test">Settings</button>
       </nav>
@@ -868,6 +996,17 @@
         <h2>Maps</h2><select id="maps"></select><div class="actions"><button id="mapGo">Open map</button><button id="mapTeleport">Map + teleport</button></div>
         <p class="hint">Map changes navigate normally. Travel tools require an authorized private session.</p>
       </section>
+      <section id="npc" hidden>
+        <h2>NPC formations</h2>
+        <label class="field">Shape<select data-setting="npcShape">
+          <option value="circle">Circle</option><option value="square">Square</option><option value="dome">3D dome</option>
+        </select></label>
+        <div class="grid">${row("NPC count (4–24)","npcCount")}${row("Radius (m)","npcRadius",.5)}</div>
+        ${toggle("Follow taxi","npcFollow","Move the formation with your car, or keep it at the spawn point")}
+        <div class="actions"><button id="spawnFormation" class="primary">Spawn / recenter</button><button id="clearFormation">Clear</button></div>
+        <div class="coords" id="formationStatus" aria-live="polite">Waiting for pedestrian renderer…</div>
+        <p class="hint">Decorative NPCs only. They are visible on your screen, do not interact, and are not sent to multiplayer.</p>
+      </section>
       <section id="radio" hidden>
         <h2>Soundboard</h2>
         <p class="hint">Pick a sound file for local playback on your device.</p>
@@ -890,6 +1029,8 @@
     const q = s => ui.querySelector(s);
     q("#close").onclick = show;
     q("#launcher").onclick = show;
+    q("#spawnFormation").onclick=spawnFormation;
+    q("#clearFormation").onclick=clearFormation;
     q("#nativeLow").onclick=()=>chooseGraphics(false);
     q("#nativeAuto").onclick=()=>chooseGraphics(true);
     q("#pickWaypoint").onclick=startWaypoint;
@@ -1001,7 +1142,7 @@
       location.assign(item[2]);
     };
     q("#reset").onclick = () => {
-      Object.assign(state,defaults); stopAltitude(); soundStop(); waypoint=null;pickingWaypoint=false; save(); syncAll(); refresh(); message("Settings reset.");
+      clearFormation(); Object.assign(state,defaults); stopAltitude(); soundStop(); waypoint=null;pickingWaypoint=false; save(); syncAll(); refresh(); message("Settings reset.");
     };
 
     syncAll();
@@ -1050,6 +1191,9 @@
     setText(q("#renderInfo"),Number.isFinite(scale)?"Current internal scale: "+Math.round(scale*100)+"%":"Waiting for renderer…");
     const hasGraphics=typeof bridge.graphics?.choose==="function"&&!!bridge.graphicsOptions?.CHOICES?.length;
     q("#nativeLow").disabled=q("#nativeAuto").disabled=!hasGraphics;
+    q("#spawnFormation").disabled=!formationReady();
+    q("#clearFormation").disabled=!formationActive;
+    setText(q("#formationStatus"),formationError||(formationActive?state.npcCount+" local NPCs · "+(state.npcFollow?"following taxi":"anchored"):(formationReady()?"Ready · local only":"Waiting for pedestrian renderer…")));
     if(activeTab==="travel")renderLobby();
     if(activeTab==="radio")updateSoundUI();
   }
